@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
-import { chromium, type Page } from "playwright";
+import { chromium, type Page, type Request } from "playwright";
 import { startApp } from "../src/server/app.js";
 import { launchRuntime } from "../tests/helpers/runtime.js";
+import { auditedBody, expectedRestartRead } from "./browser-response.js";
 import { clickCommand } from "./browser-command.js";
 
 const fullMatch = process.argv.includes("--full");
@@ -20,6 +21,13 @@ const errors: string[] = [];
 const responseChecks: Promise<void>[] = [];
 const unexpectedResponses: string[] = [];
 let restarting = false;
+const reloadEpoch = new WeakMap<Page, number>();
+const requestEpoch = new WeakMap<Request, number>();
+/** Mark only deliberate restart reloads, retaining attribution for late body reads. */
+async function reloadAfterRestart(page: Page): Promise<void> {
+  reloadEpoch.set(page, (reloadEpoch.get(page) ?? 0) + 1);
+  await page.reload();
+}
 const password = "browser-test-password-123";
 async function wait(page: Page, id: string, text: string) {
   await page.waitForFunction(
@@ -575,14 +583,19 @@ try {
       )
         errors.push(m.text());
     });
+    page.on("request", (request) => requestEpoch.set(request, reloadEpoch.get(page) ?? 0));
     page.on("response", (response) => {
       if (response.status() < 400) return;
       const duringRestart = restarting;
       responseChecks.push(
         (async () => {
           const path = new URL(response.url()).pathname;
-          const body = await response.json().catch(() => null);
           const request = response.request();
+          const result = await auditedBody(
+            response,
+            () => (requestEpoch.get(request) ?? 0) < (reloadEpoch.get(page) ?? 0),
+          );
+          const { body } = result;
           const input = request.method() === "POST" ? request.postDataJSON() : null;
           const knownConflict =
             path === "/api/runtime" &&
@@ -605,12 +618,13 @@ try {
             readOnly &&
             response.status() === 429 &&
             body?.error?.code === "LIMIT_REACHED";
-          const interruptedRead =
-            duringRestart &&
-            path === "/api/runtime" &&
-            readOnly &&
-            response.status() === 503 &&
-            ["UNAVAILABLE", "SCHEDULER_UNAVAILABLE"].includes(body?.error?.code);
+          const interruptedRead = expectedRestartRead(
+            path,
+            response.status(),
+            input?.name,
+            duringRestart,
+            result,
+          );
           if (!knownConflict && !knownRangeRejection && !rejectedReadAdmission && !interruptedRead)
             unexpectedResponses.push(
               JSON.stringify({ path, status: response.status(), input, body }),
@@ -834,8 +848,8 @@ try {
       if (wave === 0) {
         restarting = true;
         await runtime.restart();
-        await a.reload();
-        await b.reload();
+        await reloadAfterRestart(a);
+        await reloadAfterRestart(b);
         await wait(a, "match-status", "ACTIVE");
         await wait(b, "match-status", "ACTIVE");
         await wait(a, "game-state", "LIVE");
@@ -850,7 +864,7 @@ try {
     restarting = true;
     await runtime.restart();
     for (const page of [a, b]) {
-      await page.reload();
+      await reloadAfterRestart(page);
       await wait(page, "game-state", "LIVE");
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       assert(
